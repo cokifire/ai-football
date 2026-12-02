@@ -164,10 +164,9 @@ def _call_codex_provider(
 ) -> dict | None:
     """经 codex exec 完成一次预测推理，并校验其结构化输出。
 
-    失败对 codex 重试 codex_retries 次（覆盖执行失败、解析失败、缺字段、
-    让球方向矛盾四类不合规输出），不回退 HTTP。输出由 --output-schema 强约束
-    为 10 字段 JSON，这里仍做解析/归一/必填/方向一致性二次校验，
-    防 schema 之外的脏数据进库。
+    失败对 codex 重试 codex_retries 次（覆盖执行失败、解析失败、缺字段
+    三类不合规输出），不回退 HTTP。输出由 --output-schema 强约束为 10 字段
+    JSON，这里仍做解析/归一/必填二次校验，防 schema 之外的脏数据进库。
     """
     deadline = time.monotonic() + float(settings.codex_timeout_predict)
     attempts = max(settings.codex_retries, 0) + 1
@@ -201,9 +200,6 @@ def _call_codex_provider(
         parsed = _normalize_llm_fields(parsed)
         if not _has_required_llm_fields(parsed):
             logger.warning("{} 返回缺少必要预测字段，keys={}", provider_name, sorted(parsed.keys()))
-            continue
-        if not _check_handicap_consistency(parsed):
-            logger.warning("{} 让球方向与胜平负结论矛盾，重试(第 {} 次)", provider_name, attempt)
             continue
         return parsed
     return None
@@ -296,58 +292,6 @@ def _has_required_llm_fields(data: dict) -> bool:
     for k in required:
         v = data.get(k)
         if v is None or str(v).strip() == "":
-            return False
-    return True
-
-
-def _llm_pct(v) -> float | None:
-    """把 '60%' / 0.6 / 60 统一转成 0-1 概率；解析失败返回 None。"""
-    if v is None:
-        return None
-    s = str(v).strip().replace("%", "").replace("％", "")
-    try:
-        f = float(s)
-    except (ValueError, TypeError):
-        return None
-    return f / 100.0 if f > 1 else f
-
-
-def _check_handicap_consistency(data: dict) -> bool:
-    """让 0.5 球盘下 win 与 handicap 方向一致性硬校验。
-
-    只在盘口为 ±0.5 时生效：此时让球方赢球即穿盘，赢盘概率可由 win/win_pct
-    直接确定，其余组合跳过（避免误杀）：
-      - 客让0.5（handicap_num=+0.5）& win=客胜：客队赢盘=P(客胜)=win_pct，主队赢盘=1-win_pct
-      - 主让0.5（handicap_num=-0.5）& win=主胜：主队赢盘=P(主胜)=win_pct，客队赢盘=1-win_pct
-    1.0 球以上盘口让球方可"赢球但输盘"（如客让1.5、客队仅净胜1球），受让方
-    赢盘概率显著高于 1-win_pct，不能用 1-win_pct 硬比；否则会把 LLM 单一自洽
-    分布下的合法结论误判为矛盾（2026-11-13 fixture=1528970 曾三次误杀）。
-    返回 False 表示自相矛盾（如 win=客胜60% 却在客让0.5 下注主队且 pct≈59%）。
-    """
-    win = str(data.get("win") or "").strip()
-    hteam = str(data.get("handicap_team") or "").strip()
-    if win not in ("主胜", "客胜") or hteam not in ("主队", "客队"):
-        return True
-    win_pct = _llm_pct(data.get("win_pct"))
-    hpct = _llm_pct(data.get("handicap_pct"))
-    try:
-        hc = float(str(data.get("handicap_num") or "").strip().lstrip("+"))
-    except (ValueError, TypeError):
-        return True
-    if win_pct is None or hpct is None:
-        return True
-    # 等式只在让 0.5 球时成立，更大的盘口交给 LLM 的自洽分布判断
-    if abs(abs(hc) - 0.5) > 1e-9:
-        return True
-
-    tol = 0.03  # 3pp 舍入容差
-    if win == "客胜" and hc > 0:
-        # 客让0.5：主队赢盘应为 1 - P(客胜)
-        if hteam == "主队" and hpct > (1.0 - win_pct) + tol:
-            return False
-    elif win == "主胜" and hc < 0:
-        # 主让0.5：客队赢盘应为 1 - P(主胜)
-        if hteam == "客队" and hpct > (1.0 - win_pct) + tol:
             return False
     return True
 
