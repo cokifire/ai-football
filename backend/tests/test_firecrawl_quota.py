@@ -107,7 +107,7 @@ def test_scrape_pages_raises_and_marks_on_quota(no_db):
     """详情页抓取撞到额度耗尽时必须向上抛 (中止整个抓取), 同时记账。"""
 
     class _BoomApp:
-        def scrape_url(self, *args, **kwargs):
+        def scrape(self, *args, **kwargs):
             raise _http_error(402, "Payment required")
 
     matches = [("web", {"url": "https://example.com/a", "title": "A vs B preview"})]
@@ -150,26 +150,14 @@ def test_scrape_match_analysis_fast_fails_when_latched(monkeypatch, no_db):
 def _install_fake_firecrawl(monkeypatch, client_cls):
     """把假 firecrawl 包塞进 sys.modules, 让函数里的懒导入拿到假客户端。
 
-    连 firecrawl.v1.client 一起造假 — 采集流程还会
-    from firecrawl.v1.client import V1ScrapeOptions。
+    采集流程 `from firecrawl import Firecrawl as FirecrawlClient`。
     """
     import sys
     import types
 
-    class _FakeScrapeOptions:
-        def __init__(self, **kwargs):
-            self.kwargs = kwargs
-
     module = types.ModuleType("firecrawl")
-    module.V1FirecrawlApp = client_cls
-    v1 = types.ModuleType("firecrawl.v1")
-    client_mod = types.ModuleType("firecrawl.v1.client")
-    client_mod.V1ScrapeOptions = _FakeScrapeOptions
-    module.v1 = v1
-    v1.client = client_mod
+    module.Firecrawl = client_cls
     monkeypatch.setitem(sys.modules, "firecrawl", module)
-    monkeypatch.setitem(sys.modules, "firecrawl.v1", v1)
-    monkeypatch.setitem(sys.modules, "firecrawl.v1.client", client_mod)
 
 
 class _CreditUsageApp:
@@ -291,13 +279,13 @@ class _RoutingApp:
         exc = _BEHAVIOR.get(self.api_url, {}).get("search_exc")
         if exc is not None:
             raise exc
-        return SimpleNamespace(web=[])
+        return {"web": []}
 
-    def scrape_url(self, *args, **kwargs):
+    def scrape(self, *args, **kwargs):
         exc = _BEHAVIOR.get(self.api_url, {}).get("scrape_exc")
         if exc is not None:
             raise exc
-        return SimpleNamespace(data=SimpleNamespace(markdown=""))
+        return {"markdown": ""}
 
 
 def _setup_proxy(monkeypatch, *, base_url=_PROXY_URL, api_key="sk-proxy", http_proxy=""):
@@ -461,7 +449,7 @@ _PROXY_HTTP = "http://user:s3cret@10.0.0.9:8080"
 
 
 def test_proxy_client_sends_proxies_and_backup_key(monkeypatch):
-    """适配器必须带 proxies + 备用 key 打 /v1/search, 且脱敏只在日志层。"""
+    """适配器必须带 proxies + 备用 key 打 /v2/search, 且脱敏只在日志层。"""
     calls = _capture_post(monkeypatch, _FakeResponse(200, {"success": True, "data": []}))
 
     client = fetch._ProxiedFirecrawlClient(
@@ -470,16 +458,16 @@ def test_proxy_client_sends_proxies_and_backup_key(monkeypatch):
     result = client.search(query="q", limit=3)
 
     assert len(calls) == 1
-    assert calls[0]["url"] == f"{_MAIN_URL}/v1/search"
+    assert calls[0]["url"] == f"{_MAIN_URL}/v2/search"
     assert calls[0]["json"]["query"] == "q"
     assert calls[0]["json"]["limit"] == 3
     assert calls[0]["proxies"] == {"http": _PROXY_HTTP, "https": _PROXY_HTTP}
     assert calls[0]["headers"]["Authorization"] == "Bearer sk-backup"
-    assert result["data"] == []
+    assert result["web"] == []
 
 
-def test_proxy_client_scrape_url_shape(monkeypatch):
-    """scrape_url 打 /v1/scrape, 返回内层 data (与 SDK 一致)。"""
+def test_proxy_client_scrape_shape(monkeypatch):
+    """scrape 打 /v2/scrape, 返回内层 data (与 SDK 一致)。"""
     calls = _capture_post(
         monkeypatch,
         _FakeResponse(200, {"success": True, "data": {"markdown": "hello 2026"}}),
@@ -488,7 +476,7 @@ def test_proxy_client_scrape_url_shape(monkeypatch):
     client = fetch._ProxiedFirecrawlClient(
         api_key="sk-backup", base_url=_MAIN_URL, http_proxy=_PROXY_HTTP,
     )
-    result = client.scrape_url(
+    result = client.scrape(
         "https://example.com/a",
         formats=["markdown"],
         only_main_content=True,
@@ -496,7 +484,7 @@ def test_proxy_client_scrape_url_shape(monkeypatch):
         block_ads=True,
     )
 
-    assert calls[0]["url"] == f"{_MAIN_URL}/v1/scrape"
+    assert calls[0]["url"] == f"{_MAIN_URL}/v2/scrape"
     assert calls[0]["json"]["url"] == "https://example.com/a"
     assert calls[0]["json"]["onlyMainContent"] is True
     assert result == {"markdown": "hello 2026"}
@@ -569,7 +557,7 @@ def test_search_requests_omit_scrape_options(monkeypatch, no_db):
     """search 请求体不得带 scrapeOptions。
 
     带了之后 Firecrawl 会把每条结果都刮一遍并按 1 credit/页收费, 而这里只用
-    URL/标题挑候选, 正文还要用 scrape_url 单独付一次 —— 等于同一批页面买两遍。
+    URL/标题挑候选, 正文还要用 scrape 单独付一次 —— 等于同一批页面买两遍。
     """
     _setup_proxy(monkeypatch, http_proxy=_PROXY_HTTP)
     calls = _capture_post(monkeypatch, _FakeResponse(200, {"success": True, "data": []}))
@@ -583,7 +571,7 @@ def test_search_requests_omit_scrape_options(monkeypatch, no_db):
         firecrawl_base_url=_MAIN_URL,
     )
 
-    searches = [c for c in calls if c["url"].endswith("/v1/search")]
+    searches = [c for c in calls if c["url"].endswith("/v2/search")]
     assert searches, "未发出任何搜索请求"
     for call in searches:
         assert "scrapeOptions" not in (call.get("json") or {}), call["json"]

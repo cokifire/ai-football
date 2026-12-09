@@ -84,7 +84,8 @@ def _redact_secrets(text: str, api_key: str = "") -> str:
 def _exception_status_code(exc: BaseException) -> int | None:
     """从 Firecrawl SDK 抛出的异常里取 HTTP 状态码 (兼容多种 SDK 形状)。
 
-    v1 SDK 走 requests.exceptions.HTTPError, 状态码挂在 .response;
+    v1 SDK 走 requests.exceptions.HTTPError, 状态码挂在 .response; v2 SDK
+    抛 FirecrawlError, status_code 挂在异常对象上、response 仍是 requests.Response。
     其它 SDK/反代可能直接把 status_code 或 status 挂在异常对象上。
     """
     for holder in (exc, getattr(exc, "response", None)):
@@ -206,14 +207,14 @@ def _firecrawl_proxy_config() -> dict | None:
 
 
 class _ProxiedFirecrawlClient:
-    """Duck-type 兼容 firecrawl v1 SDK 的代理客户端 (search / scrape_url)。
+    """Duck-type 兼容 firecrawl v2 SDK 的代理客户端 (search / scrape)。
 
     为什么不用 SDK: SDK 的 search/scrape 走 requests.post 但不接受 proxies
     参数, 只能靠 HTTP_PROXY/HTTPS_PROXY 环境变量生效 — 改进程环境变量会
     波及并发线程里其它请求 (httpx/requests 都读 env), 不能这么干。于是代理
     路径自己发请求, 接口形状与 SDK 保持一致, 采集流程无需区分两端点。
 
-    请求形状照抄 SDK (v1): POST {base}/v1/search 与 /v1/scrape,
+    请求形状照抄 SDK (v2): POST {base}/v2/search 与 /v2/scrape,
     Authorization: Bearer <key>, 错误语义一致 — 非 2xx 抛带 .response 的
     HTTPError (额度识别要读状态码), 200 但 body 带 error 抛普通 Exception。
     """
@@ -260,7 +261,7 @@ class _ProxiedFirecrawlClient:
 
     @staticmethod
     def _scrape_options_dict(scrape_options: Any) -> dict | None:
-        """把 V1ScrapeOptions (pydantic / shim / dict) 序列化成 JSON body。"""
+        """把 ScrapeOptions (pydantic / shim / dict) 序列化成 JSON body。"""
         if scrape_options is None:
             return None
         if isinstance(scrape_options, dict):
@@ -276,9 +277,9 @@ class _ProxiedFirecrawlClient:
         return None
 
     def credit_usage(self) -> Any:
-        """GET /v1/team/credit-usage (与 SDK 的 get_credit_usage 同形状)。"""
+        """GET /v2/team/credit-usage (与 SDK 的 get_credit_usage 同形状)。"""
         response = requests.get(
-            f"{self.base_url}/v1/team/credit-usage",
+            f"{self.base_url}/v2/team/credit-usage",
             headers=self._headers(),
             timeout=30.0,
             proxies=self._proxies,
@@ -296,16 +297,16 @@ class _ProxiedFirecrawlClient:
         options = self._scrape_options_dict(scrape_options)
         if options:
             payload["scrapeOptions"] = options
-        data = self._post("/v1/search", payload, timeout=70.0, action="search")
-        # 与 SDK 一致: 返回带 .data 的形状, _result_items 认 dict 也认 pydantic。
-        # creditsUsed 跟着原样带上, 便于调用方记账 (SDK 的响应同理带该字段)。
-        return {
-            "success": True,
-            "data": (data or {}).get("data") or [],
-            **({"creditsUsed": data["creditsUsed"]} if isinstance(data, dict) and "creditsUsed" in data else {}),
-        }
+        data = self._post("/v2/search", payload, timeout=70.0, action="search")
+        # v2 把结果按来源分组放在 data.web / data.news / data.images 下;
+        # 直接返回内层 data, 与 SDK 的 SearchData.model_dump() 同形状,
+        # 便于 _result_items 认 web/news 键。
+        inner = (data or {}).get("data")
+        if isinstance(inner, dict):
+            return inner
+        return {"web": inner if isinstance(inner, list) else []}
 
-    def scrape_url(
+    def scrape(
         self,
         url: str,
         *,
@@ -324,9 +325,9 @@ class _ProxiedFirecrawlClient:
             payload["removeBase64Images"] = remove_base64_images
         if block_ads is not None:
             payload["blockAds"] = block_ads
-        data = self._post("/v1/scrape", payload, timeout=95.0, action="scrape URL")
-        # SDK 返回的是内层 data; _scrape_article_pages 会再解一层, 两种都认。
-        # creditsUsed 原样带上, 供调用方累计本次情报抓取的账单。
+        data = self._post("/v2/scrape", payload, timeout=95.0, action="scrape URL")
+        # SDK 返回的是内层 data (Document); _scrape_article_pages 会再解一层,
+        # 两种都认。creditsUsed 原样带上, 供调用方累计本次情报抓取的账单。
         inner = (data or {}).get("data") or {}
         if isinstance(inner, dict) and isinstance(data, dict) and "creditsUsed" in data:
             inner = {**inner, "creditsUsed": data["creditsUsed"]}
@@ -346,22 +347,33 @@ def _raise_if_quota(
 
 
 def _credit_usage_fields(response: Any) -> dict:
-    """从 SDK 响应里取 credit-usage 字段, 兼容 pydantic 对象与裸 dict 两种形状。"""
+    """从 SDK 响应里取 credit-usage 字段, 兼容 pydantic 对象与裸 dict 两种形状。
+
+    v2 REST 端点返回 camelCase (remainingCredits/planCredits/...), 而 SDK 的
+    CreditUsage pydantic 模型是 snake_case; 两种都要认。
+    """
     if isinstance(response, dict):
         data = response.get("data", response)
     else:
         data = getattr(response, "data", response)
 
-    def _pick(name: str):
+    def _pick(*names: str):
         if isinstance(data, dict):
-            return data.get(name)
-        return getattr(data, name, None)
+            for name in names:
+                if name in data:
+                    return data[name]
+            return None
+        for name in names:
+            value = getattr(data, name, None)
+            if value is not None:
+                return value
+        return None
 
     return {
-        "remaining_credits": _pick("remaining_credits"),
-        "plan_credits": _pick("plan_credits"),
-        "billing_period_start": _pick("billing_period_start"),
-        "billing_period_end": _pick("billing_period_end"),
+        "remaining_credits": _pick("remaining_credits", "remainingCredits"),
+        "plan_credits": _pick("plan_credits", "planCredits"),
+        "billing_period_start": _pick("billing_period_start", "billingPeriodStart"),
+        "billing_period_end": _pick("billing_period_end", "billingPeriodEnd"),
     }
 
 
@@ -409,10 +421,7 @@ def refresh_firecrawl_quota_status(
             )
             fields = _credit_usage_fields(app.credit_usage())
         else:
-            try:
-                from firecrawl import V1FirecrawlApp as FirecrawlClient
-            except ImportError:
-                from firecrawl import FirecrawlApp as FirecrawlClient
+            from firecrawl import Firecrawl as FirecrawlClient
 
             app = FirecrawlClient(api_key=api_key or None, api_url=firecrawl_base_url)
             fields = _credit_usage_fields(app.get_credit_usage())
@@ -672,10 +681,10 @@ def _matching_items(result: Any, *, home_team: str, away_team: str, source_site:
 def _credits_used(response: Any) -> int | None:
     """Read the credits billed for one Firecrawl call, or None when unreported.
 
-    2026-10-30 实测: hosted v1 的 /v1/search、/v1/scrape 都不返回该字段
-    (SDK 的 V1SearchResponse / V1ScrapeResponse 模型里也没有), 代理适配器虽
-    然原样透传, 拿到的仍然是 None。此时靠账号额度差值 (_remaining_credits)
-    才是准的, 所以这里必须返回 None 而不是当成 0。
+    2026-10-30 实测: hosted v1 的 search、scrape 都不返回该字段
+    (SDK 的 V1SearchResponse / V1ScrapeResponse 模型里也没有), v2 同理,
+    代理适配器虽然原样透传, 拿到的仍然是 None。此时靠账号额度差值
+    (_remaining_credits) 才是准的, 所以这里必须返回 None 而不是当成 0。
     """
     for key in ("creditsUsed", "credits_used"):
         value: Any = None
@@ -727,7 +736,7 @@ def _remaining_credits(app: Any) -> int | None:
 
     v1 search/scrape responses do not report creditsUsed (the SDK models never
     had the field), so the reliable per-fixture number is the account-level
-    delta from GET /v1/team/credit-usage, which is itself not billed.
+    delta from GET /v2/team/credit-usage, which is itself not billed.
     """
     for method_name in ("credit_usage", "get_credit_usage"):
         fn = getattr(app, method_name, None)
@@ -788,7 +797,7 @@ def _scrape_article_pages(
     for source, item in matches[:limit]:
         url = str(item.get("url") or item.get("link") or "")
         try:
-            response = app.scrape_url(
+            response = app.scrape(
                 url,
                 formats=["markdown"],
                 only_main_content=True,
@@ -1219,12 +1228,8 @@ def _collect_match_intelligence(
                 http_proxy=http_proxy,
             )
         else:
-            # firecrawl 4.x exposes the web search API through V1FirecrawlApp;
-            # older releases exposed the same method on FirecrawlApp.
-            try:
-                from firecrawl import V1FirecrawlApp as FirecrawlClient
-            except ImportError:
-                from firecrawl import FirecrawlApp as FirecrawlClient
+            # firecrawl v2 的 web search 走统一客户端 Firecrawl (v2 by default)。
+            from firecrawl import Firecrawl as FirecrawlClient
             # Self-hosted Firecrawl is normally exposed on port 3002. The API
             # key is optional for local deployments, while api_url makes sure
             # the SDK never falls back to the hosted Firecrawl service.
@@ -1292,7 +1297,7 @@ def _collect_match_intelligence(
                 try:
                     # 不带 scrape_options: 付费规则是 2 credits/10 条结果,
                     # 带上抓取选项后每条结果还要再收一次全文抓取的钱, 而这里
-                    # 只需要 URL/标题去挑候选, 正文由下面 scrape_url 单独付费。
+                    # 只需要 URL/标题去挑候选, 正文由下面 scrape 单独付费。
                     result = app.search(
                         query=query,
                         limit=per_site_limit,
