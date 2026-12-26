@@ -54,12 +54,21 @@ def _build_command(*, workdir: str, out_path: str, model: str, base_url: str,
         cmd += ["--output-schema", schema_path]
     # 最终消息文件：优先于 stdout 解析
     cmd += ["-o", out_path]
-    # 非 OpenAI 提供商通常不支持 codex 内置的 namespace 工具（multi_agent、MCP），
-    # 也不支持 OpenAI 托管的 web_search 工具；它们会导致 third-party Responses API
-    # 返回 400: tools[N].type unknown variant `namespace` / `web_search`。
-    # exec 模式为单次非交互调用，本就不需要 multi_agent/web_search，遇到自定义 provider 时关闭。
+    # 非 OpenAI 提供商通常不支持 codex 内置的 namespace 工具（multi_agent、goals、
+    # message_user、MCP），也不支持 OpenAI 托管的 web_search 工具；它们会导致
+    # third-party Responses API 返回 400: tools[N].type unknown variant `namespace` / `web_search`。
+    # exec 模式为单次非交互调用，本就不需要这些工具，遇到自定义 provider 时关闭。
+    #
+    # 注意（codex 0.179.0）：旧写法 -c features.multi_agent=false 已失效——该 feature 被标记
+    # deprecated 后不再被读取，namespace 工具仍会随请求发出。0.179.0 起的正确关法是：
+    # - multi_agent_v1 namespace（子智能体）+ list_agent_models → --disable multi_agent
+    # - goals namespace                                      → --disable goals
+    # - message_user namespace（request_user_input）         → tools.experimental_request_user_input.enabled=false
+    # - web_search 工具                                       → 顶层 web_search = "disabled"
     if base_url:
-        cmd += ["-c", "features.multi_agent=false"]
+        cmd += ["--disable", "multi_agent"]
+        cmd += ["--disable", "goals"]
+        cmd += ["-c", "tools.experimental_request_user_input = { enabled = false }"]
         cmd += ["-c", 'web_search = "disabled"']
     if base_url:
         # .env 配了 base_url 时覆盖 config.toml 的 provider；key 不在此处，
@@ -75,8 +84,9 @@ def _build_command(*, workdir: str, out_path: str, model: str, base_url: str,
             "-c", f'model_provider = "{pid}"',
         ]
     if settings.codex_network:
-        # codex exec 没有 --search 参数，联网开关只能走 -c 覆盖
-        cmd += ["-c", 'network_access = "enabled"']
+        # 新版 Codex 将沙箱脚本联网放在 workspace-write 配置下；
+        # --search 只控制托管网页搜索，不能替代这里的命令联网权限。
+        cmd += ["-c", "sandbox_workspace_write.network_access=true"]
     return cmd
 
 

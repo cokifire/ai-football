@@ -122,6 +122,22 @@ def test_sandbox_and_workspace_flags(monkeypatch):
     assert cmd[cmd.index("-C") + 1] == cwd
 
 
+@pytest.mark.parametrize("network_enabled", [True, False])
+def test_network_override_uses_current_sandbox_config(monkeypatch, network_enabled):
+    monkeypatch.setattr(codex_cli.settings, "codex_network", network_enabled)
+    holder = _spawn(monkeypatch, output_file_text="ok")
+
+    run_codex("p")
+    cmd = holder["proc"].cmd
+
+    # 新版 Codex 只接受 sandbox_workspace_write 下的布尔配置；
+    # 顶层 network_access 会在模型请求前直接导致 CLI 退出。
+    assert ("sandbox_workspace_write.network_access=true" in cmd) is network_enabled
+    assert 'network_access = "enabled"' not in cmd
+    # 沙箱脚本联网与托管网页搜索是两套能力，不能相互替代。
+    assert "--search" not in cmd
+
+
 def test_base_url_override_adds_provider_config(monkeypatch):
     holder = _spawn(monkeypatch, output_file_text="ok")
     run_codex("p", base_url="http://localhost:8080/v1")
@@ -129,8 +145,11 @@ def test_base_url_override_adds_provider_config(monkeypatch):
     assert 'model_providers.codex_env.base_url = "http://localhost:8080/v1"' in cmd
     assert 'model_provider = "codex_env"' in cmd
     assert 'model_providers.codex_env.wire_api = "responses"' in cmd
-    # 自定义 provider 时关闭 multi_agent/web_search，避免发送 namespace/web_search 工具导致 400
-    assert 'features.multi_agent=false' in cmd
+    # 自定义 provider 时关闭 namespace/web_search 工具，避免 third-party Responses API 400。
+    # codex 0.179.0 起 -c features.multi_agent=false 已失效，改用 --disable 与 tools.* 配置。
+    assert "--disable" in cmd and "multi_agent" in cmd
+    assert "--disable" in cmd and "goals" in cmd
+    assert 'tools.experimental_request_user_input = { enabled = false }' in cmd
     assert 'web_search = "disabled"' in cmd
 
 
@@ -141,7 +160,8 @@ def test_no_base_url_keeps_server_provider(monkeypatch):
     assert not any(str(c).startswith("model_providers.") for c in cmd)
     assert not any(str(c).startswith("model_provider =") for c in cmd)
     # 未覆盖 provider 时不应注入 features 覆盖，尊重服务器默认配置
-    assert 'features.multi_agent=false' not in cmd
+    assert "--disable" not in cmd
+    assert 'tools.experimental_request_user_input = { enabled = false }' not in cmd
     assert 'web_search = "disabled"' not in cmd
 
 
