@@ -85,13 +85,13 @@ class Settings(BaseSettings):
     # ── codex CLI 执行环境 ──
     codex_bin: str = "codex"          # 可执行文件名或绝对路径
     codex_home: str = ""              # CODEX_HOME；空=继承环境（默认 ~/.codex）
-    # 沙箱模式：预测要跑 football-bayes skill 的脚本（复制到临时工作目录执行），
-    # read-only 会让 skill 无法工作
+    # 沙箱模式：预测由 codex 跑 football-detective skill（宿主集成模式，数据由
+    # prompt 注入、输出受 --output-schema 约束），read-only 会让 skill 无法工作
     codex_sandbox: str = "workspace-write"
     codex_timeout_predict: int = 1200        # 单场预测（含重试）总墙钟秒数
     codex_timeout_intelligence: int = 1200  # 情报审核/清洗（含重试）总墙钟秒数
     codex_retries: int = 2                  # 失败仅对 codex 自身重试次数
-    codex_skill_name: str = "football-bayes"  # prompt 中以 $<name> 触发的 skill
+    codex_skill_name: str = "football-detective"  # prompt 中以 $<name> 触发的 skill
     codex_provider_id: str = "codex_env"      # base_url 非空时 -c 覆盖用的 provider id
     codex_api_key_env: str = "CODEX_API_KEY"  # 注入 api_key 的环境变量名（对齐 config.toml 的 env_key）
     codex_network: bool = True                # 允许联网（skill 的 S7 外部交叉验证需要）

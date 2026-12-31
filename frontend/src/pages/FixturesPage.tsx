@@ -1280,14 +1280,6 @@ const toText = (v: any): string => {
     return String(v)
   }
 }
-// 证据适用方：schedule_density 按主/客各生成一条，reason 可能完全相同，
-// 必须显示 side 才能区分两条记录。
-const sideLabel = (side: any): string => {
-  if (side === 'home') return '主队'
-  if (side === 'away') return '客队'
-  if (side === 'draw') return '平局'
-  return ''
-}
 // 概率格式化：0~1 之间视为概率转百分比，否则按已为百分比处理
 const fmtPct = (v: any): string => {
   if (v === null || v === undefined || v === '') return '-'
@@ -1347,40 +1339,13 @@ function PredictionResult({ result, fixture }: { result: any; fixture?: any }) {
         <section className="rounded-xl border border-primary-100 bg-primary-50/40 p-4 space-y-4">
           <div className="flex items-center justify-between gap-3">
             <div>
-              <h4 className="font-semibold">贝叶斯推理</h4>
+              <h4 className="font-semibold">侦探画像</h4>
               <p className="text-xs text-gray-500">
-                {bayes.version ? `版本 ${toText(bayes.version)} · ` : ''}概率以模型输出为准，此处仅展示证据与风险
+                概率以 LLM 最终判断为准，此处仅展示风险与来源记录
               </p>
             </div>
             <span className="text-xs text-gray-500">来源状态：{Object.entries(bayesSourceStatus).map(([key, count]) => `${key} ${count}`).join(' · ')}</span>
           </div>
-
-          {Array.isArray(bayes.updates) && bayes.updates.length > 0 && (
-            <div>
-              <h5 className="text-sm font-medium mb-2">证据更新</h5>
-              <div className="space-y-1.5">
-                {bayes.updates.map((item: any, index: number) => (
-                  <div key={`${item.type || 'update'}-${item.side || ''}-${index}`} className="flex flex-wrap items-baseline justify-between gap-x-4 gap-y-1 rounded-lg bg-white px-3 py-2 text-sm border border-gray-100">
-                    <span className="font-medium">
-                      {toText(item.type)}{sideLabel(item.side) ? ` · ${sideLabel(item.side)}` : ''}
-                    </span>
-                    <span className="text-gray-600">
-                      {toText(item.reason || (item.status === 'UNAVAILABLE' ? 'UNAVAILABLE' : ''))}
-                      {/* cap 为 0 的证据（如 lineup_confirmation）按定义不会移动概率 */}
-                      {Number(item.cap) === 0 && (
-                        <span className="ml-2 text-xs text-gray-400">仅影响置信度，不移动概率</span>
-                      )}
-                    </span>
-                    <span className="text-xs text-gray-500">
-                      {Number(item.applied_delta || 0) !== 0
-                        ? `对数概率权重 ${Number(item.applied_delta).toFixed(3)}`
-                        : toText(item.status)}
-                    </span>
-                  </div>
-                ))}
-              </div>
-            </div>
-          )}
 
           {bayesRisks.length > 0 && (
             <div>
@@ -1393,7 +1358,7 @@ function PredictionResult({ result, fixture }: { result: any; fixture?: any }) {
 
           {(bayesRisk.market || result.bayes?.market_check) && (
             <p className="text-xs text-gray-600">
-              市场校验：{toText((bayesRisk.market || result.bayes?.market_check)?.risk || '赔率未改变 P1，仅用于分歧提示')}
+              市场校验：{toText((bayesRisk.market || result.bayes?.market_check)?.risk || '赔率不改变概率，仅用于分歧提示')}
             </p>
           )}
 
@@ -1416,7 +1381,7 @@ function PredictionResult({ result, fixture }: { result: any; fixture?: any }) {
 
       {/* 胜平负概率（模型） */}
       <div>
-        <h4 className="font-semibold mb-2">{bayes ? '胜平负概率（P1 贝叶斯更新后）' : '胜平负概率（模型）'}</h4>
+        <h4 className="font-semibold mb-2">胜平负概率（LLM 最终判断）</h4>
         <div className="space-y-2">
           {[
             { label: '主胜', v: xgb.win_home, cls: 'bg-primary-500' },

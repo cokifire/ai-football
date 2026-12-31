@@ -22,7 +22,7 @@ from loguru import logger
 from app.core.config import settings
 
 _SCHEMA_DIR = os.path.join(os.path.dirname(__file__), "schemas")
-# 最终预测输出契约（10 字段，落 predictions.llm_*）
+# 最终预测输出契约（13 字段，落 predictions.llm_* / win_*）
 PREDICTION_SCHEMA_PATH = os.path.join(_SCHEMA_DIR, "prediction_output.schema.json")
 # 情报审核输出契约（accepted_ids）
 INTELLIGENCE_AUDIT_SCHEMA_PATH = os.path.join(_SCHEMA_DIR, "intelligence_audit.schema.json")

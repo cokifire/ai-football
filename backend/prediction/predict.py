@@ -32,7 +32,7 @@ from prediction.features import extract_features_for_fixture
 from prediction.training.model import load_models
 from prediction.training.data import assign_group
 from prediction.bayes import (
-    BAYES_VERSION, apply_updates, blend_prior, market_divergence, team_elo_prior,
+    blend_prior, market_divergence, team_elo_prior,
 )
 from prediction.training.model import fill_na_with_medians, load_feature_medians
 from app.services.calibration_service import direction_calibration_hint
@@ -165,7 +165,7 @@ def _call_codex_provider(
     """经 codex exec 完成一次预测推理，并校验其结构化输出。
 
     失败对 codex 重试 codex_retries 次（覆盖执行失败、解析失败、缺字段
-    三类不合规输出），不回退 HTTP。输出由 --output-schema 强约束为 10 字段
+    三类不合规输出），不回退 HTTP。输出由 --output-schema 强约束为 13 字段
     JSON，这里仍做解析/归一/必填二次校验，防 schema 之外的脏数据进库。
     """
     deadline = time.monotonic() + float(settings.codex_timeout_predict)
@@ -286,6 +286,9 @@ def _has_required_llm_fields(data: dict) -> bool:
         # 胜负与比分现在是 LLM 自己的结论（不再由贝叶斯结果回填），缺了就会让
         # llm_win/llm_score 落空：命中率判不了，auto_predict 的重算条件也会一直成立。
         "win", "win_pct", "score",
+        # 三路概率：win_home/win_draw/win_away 落 LLM 最终 1X2 分布，缺了就无法
+        # 落库，重算条件同样会一直成立。
+        "home_pct", "draw_pct", "away_pct",
     )
     # 注意：handicap_num 可能为 0（平手盘），不能用 `or ""` 的布尔判断，
     # 否则合法值 0 会被误判为“缺失”，导致整场预测被丢弃。
@@ -294,6 +297,16 @@ def _has_required_llm_fields(data: dict) -> bool:
         if v is None or str(v).strip() == "":
             return False
     return True
+
+
+def _pct_to_float(value) -> float | None:
+    """把 LLM 输出的百分比字符串（如 "45%"）转成 0-1 浮点，失败返回 None。"""
+    if value is None:
+        return None
+    try:
+        return float(str(value).strip().rstrip('%')) / 100.0
+    except (ValueError, TypeError):
+        return None
 
 
 def _parse_1x2(values) -> dict | None:
@@ -381,7 +394,7 @@ def _market_over25_prob(cons: dict, share: float = 0.55) -> float | None:
     优先取 2.5 线；无 2.5 线时取两侧隐含概率最接近 50/50 的最均衡线 L，
     经泊松反解 total 后换算到 P(大2.5)，而不是把 P(大L) 直接当 P(大2.5)
     （高线时低估 ~15-20pp）。
-    share = P(主胜)/(P(主胜)+P(客胜))（P1 两路份额），仅影响 λ 拆分。
+    share = P(主胜)/(P(主胜)+P(客胜))（模型先验两路份额），仅影响 λ 拆分。
     返回 0-1 概率，无大小球共识时返回 None。
     """
     ou = (cons or {}).get("ou") or {}
@@ -733,7 +746,7 @@ def _fetch_intelligence_markdown(fixture: dict) -> tuple[str, str]:
 
     返回 ``(markdown, status)``，status 为 ``AVAILABLE`` / ``UNAVAILABLE``。
     此前来源账本里 club_news 的 status 恒为 CANDIDATE，与实际取数结果完全脱节；
-    这里把真实结果带回去，供 :func:`_bayes_evidence` 回写账本状态。
+    这里把真实结果带回去，供 :func:`_detective_evidence` 回写账本状态。
     """
     logger.info(
         "情报获取开始: fixture={}, home={}, away={}",
@@ -1005,11 +1018,9 @@ def _fetch_lineups_text(fixture_id: int, home_id: int, away_id: int) -> str:
         return "首发阵容获取失败。按阵容未确认处理，特别是世界杯/国家队赛事必须降低置信度。"
 
 
-# --- 无效控球(possession trap) 判定参数 ---
-# 效力差 = 控球占比 − Field Tilt(进攻三区传球占比)。窗口内样本不足时不判定。
-FIELD_TILT_WINDOW = 5           # 取样窗口: 近 N 场已完赛比赛
-FIELD_TILT_GAP_TRIGGER = 0.08   # 触发阈值: 效力差 ≥ 8pp 视为无效控球
-FIELD_TILT_CAP = 0.02           # 概率移动上限 (与 schedule_density 同量级)
+# --- 无效控球(possession trap) 判定已移除 ---
+# 战术风格维改由 LLM 自行从 xG/末三区传球/情报判断，不再用控球占比 − Field Tilt 的
+# 机械判定（见 SKILL.md 十一维模型的「战术风格」维）。
 
 
 def _stat_float(value) -> float | None:
@@ -1025,24 +1036,41 @@ def _stat_float(value) -> float | None:
         return None
 
 
-def _fetch_team_tactical_xg(db, team_id: int, before_date=None, n: int = 5) -> str:
-    """近 n 场场均 xG / xGA / passes_final_third，供 prompt 注入。
+# 战术画像指标：近 N 场均值注入。passes_final_third 回填稀疏（仅 Flashscore 部分
+# 场次），其余控球/传球/射门/对抗/纪律指标均全覆盖。表里没有压迫次数/tackles/
+# 边路对位等指标，这些由 LLM 在 deep_report 声明降权。
+_TACTICAL_STATS = (
+    'expected_goals', 'expected_goals_against', 'passes_final_third',
+    'Ball Possession', 'Passes accurate', 'Total passes',
+    'Total Shots', 'Shots on Goal', 'Shots insidebox', 'Shots outsidebox',
+    'Blocked Shots', 'Corner Kicks', 'Offsides',
+    'Fouls', 'Yellow Cards', 'Red Cards', 'Goalkeeper Saves',
+)
+# 百分比口径指标（stat_value 形如 '55%'），fmt 时补回 %。
+_TACTICAL_PCT_STATS = frozenset({'Ball Possession'})
 
-    数据来自 fixture_statistics（Flashscore 回填）。passes_final_third 是进攻进入
-    最后三分之一区域的传球数，比控球率更能反映真实进攻威胁。缺失标 UNAVAILABLE，
-    不用射门/角球等代理。
+
+def _fetch_team_tactical_xg(db, team_id: int, before_date=None, n: int = 5) -> str:
+    """近 n 场多指标战术画像，供 prompt 注入（战术风格维由 LLM 据此自行判断）。
+
+    数据来自 fixture_statistics（Flashscore 回填）。覆盖 xG/控球/传球/射门/对抗/
+    纪律等维度；passes_final_third 回填稀疏，缺失标 UNAVAILABLE。表里没有压迫次数/
+    tackles/边路对位等指标，这些由 LLM 在 deep_report 声明降权。
     """
     if before_date is None:
         return "UNAVAILABLE（缺少本场日期）"
-    rows = db.execute(text("""
+    # stat_type 为硬编码常量，f-string 内联无注入风险
+    types_in = ", ".join(f"'{t}'" for t in _TACTICAL_STATS)
+    rows = db.execute(text(f"""
         SELECT fs.fixture_id, fs.stat_type, fs.stat_value
           FROM fixture_statistics fs
           JOIN fixtures f ON fs.fixture_id = f.id
          WHERE fs.team_id = :tid AND f.date < :dt
            AND f.status_short IN ('FT','AET','PEN')
-           AND fs.stat_type IN ('expected_goals','expected_goals_against','passes_final_third')
+           AND fs.stat_type IN ({types_in})
          ORDER BY f.date DESC LIMIT :lim
-    """), {"tid": team_id, "dt": before_date, "lim": n * 5}).fetchall()
+    """), {"tid": team_id, "dt": before_date,
+           "lim": n * len(_TACTICAL_STATS) * 2}).fetchall()
 
     from collections import defaultdict
     fstats = defaultdict(dict)
@@ -1054,100 +1082,83 @@ def _fetch_team_tactical_xg(db, team_id: int, before_date=None, n: int = 5) -> s
             order.append(r[0])
         fstats[r[0]][r[1]] = r[2]
 
-    xg, xga, pft = [], [], []
-    for fid in order:
-        s = fstats[fid]
-        v = _stat_float(s.get('expected_goals')); xg.append(v) if v is not None else None
-        v = _stat_float(s.get('expected_goals_against')); xga.append(v) if v is not None else None
-        v = _stat_float(s.get('passes_final_third')); pft.append(v) if v is not None else None
+    def _avg(key):
+        vals = []
+        for fid in order:
+            v = _stat_float(fstats[fid].get(key))
+            if v is not None:
+                vals.append(v)
+        return round(sum(vals) / len(vals), 2) if vals else None
 
-    def _fmt(val):
-        return f"{val:.2f}" if val is not None else "UNAVAILABLE"
-    def _avg(lst):
-        return round(sum(lst) / len(lst), 2) if lst else None
-    return (f"场均xG {_fmt(_avg(xg))} / 场均xGA {_fmt(_avg(xga))} / "
-            f"场均末三区传球 {_fmt(_avg(pft))}（样本 {len(order)} 场）")
+    def _fmt(key):
+        v = _avg(key)
+        if v is None:
+            return "UNAVAILABLE"
+        return f"{v:.2f}%" if key in _TACTICAL_PCT_STATS else f"{v:.2f}"
+
+    return (
+        f"场均xG {_fmt('expected_goals')} / xGA {_fmt('expected_goals_against')}"
+        f" / 末三区传球 {_fmt('passes_final_third')}（样本 {len(order)} 场）\n"
+        f"控球率 {_fmt('Ball Possession')} / 场均准确传球 {_fmt('Passes accurate')}"
+        f" / 场均总传球 {_fmt('Total passes')}\n"
+        f"总射门 {_fmt('Total Shots')} / 射正 {_fmt('Shots on Goal')}"
+        f" / 禁区内射门 {_fmt('Shots insidebox')} / 禁区外射门 {_fmt('Shots outsidebox')}"
+        f" / 被封堵 {_fmt('Blocked Shots')}\n"
+        f"犯规 {_fmt('Fouls')} / 黄牌 {_fmt('Yellow Cards')} / 红牌 {_fmt('Red Cards')}"
+        f" / 角球 {_fmt('Corner Kicks')} / 越位 {_fmt('Offsides')}"
+        f" / 门将扑救 {_fmt('Goalkeeper Saves')}"
+    )
 
 
-def _recent_field_tilt_gap(db, team_id, kickoff,
-                           window: int = FIELD_TILT_WINDOW) -> dict:
-    """近 ``window`` 场已完赛比赛的「控球占比 − Field Tilt」均值。
+def _fetch_h2h_via_db(db, home_id: int, away_id: int, before_date=None) -> str:
+    """从本地 fixtures 表取两队历史交锋（结构化 H2H），供「交锋脉络」维注入。
 
-    Field Tilt 用 Flashscore 的 ``passes_final_third`` 按场次内外相除得到,
-    控球占比取自 API-Football 的 ``Ball Possession``。两者都按本场双方求和
-    归一化为占比, 这样即便两家数据商的三区边界/控球口径略有差异, 也不会被
-    直接放大成假信号。
-
-    某场必须四项数值(己方/对手 × 三区传球/控球)全部齐备才计入; 凑不满
-    ``window`` 场返回 ``status=UNAVAILABLE``, 由调用方按缺失处理, 不使用
-    射门、角球等作为代理近似。
+    用已有数据库数据，不依赖外部 API；只取已完赛且有比分的场次，按日期倒序
+    列最近至多 10 场。每条用存储的 home_name/away_name + 比分原样呈现，LLM 可
+    自行判断主客。
     """
-    if kickoff is None:
-        return {"status": "UNAVAILABLE", "samples": 0, "reason": "缺少本场开赛时间"}
-
-    rows = db.execute(text(f"""
-        SELECT f.id, f.date,
-               MAX(CASE WHEN fs.team_id =  :team AND fs.stat_type = 'passes_final_third'
-                        THEN fs.stat_value END) AS own_pft,
-               MAX(CASE WHEN fs.team_id <> :team AND fs.stat_type = 'passes_final_third'
-                        THEN fs.stat_value END) AS opp_pft,
-               MAX(CASE WHEN fs.team_id =  :team AND fs.stat_type = 'Ball Possession'
-                        THEN fs.stat_value END) AS own_poss,
-               MAX(CASE WHEN fs.team_id <> :team AND fs.stat_type = 'Ball Possession'
-                        THEN fs.stat_value END) AS opp_poss
-          FROM fixtures f
-          JOIN fixture_statistics fs ON fs.fixture_id = f.id
-         WHERE (f.home_id = :team OR f.away_id = :team)
-           AND f.date < :kickoff
-           AND f.status_short IN ('FT','AET','PEN')
-         GROUP BY f.id, f.date
-         ORDER BY f.date DESC
-         LIMIT {int(window)}
-    """), {"team": team_id, "kickoff": kickoff}).fetchall()
-
-    gaps = []
-    for row in rows:
-        own_pft = _stat_float(row[2])
-        opp_pft = _stat_float(row[3])
-        own_poss = _stat_float(row[4])
-        opp_poss = _stat_float(row[5])
-        if own_pft is None or opp_pft is None or own_poss is None or opp_poss is None:
-            continue
-        tilt_den = own_pft + opp_pft
-        poss_den = own_poss + opp_poss
-        if tilt_den <= 0 or poss_den <= 0:
-            continue
-        gaps.append(own_poss / poss_den - own_pft / tilt_den)
-
-    if len(gaps) < window:
-        return {"status": "UNAVAILABLE", "samples": len(gaps),
-                "reason": f"近{window}场中仅 {len(gaps)} 场可算出三区传球占比与控球占比"}
-
-    return {"status": "AVAILABLE", "samples": len(gaps),
-            "gap": round(sum(gaps) / len(gaps), 4)}
+    try:
+        if home_id is None or away_id is None:
+            return "无交锋记录"
+        params = {"home": home_id, "away": away_id}
+        cond = ""
+        if before_date is not None:
+            cond = " AND date < :bdate"
+            params["bdate"] = before_date
+        rows = db.execute(text(f"""
+            SELECT home_name, away_name, goals_home, goals_away, date, league_name
+            FROM fixtures
+            WHERE ((home_id = :home AND away_id = :away)
+                OR (home_id = :away AND away_id = :home))
+              AND goals_home IS NOT NULL AND goals_away IS NOT NULL
+              AND status_short IN ('FT','AET','PEN')
+              {cond}
+            ORDER BY date DESC
+            LIMIT 10
+        """), params).fetchall()
+        if not rows:
+            return "无交锋记录"
+        lines = []
+        for r in rows:
+            rm = dict(r._mapping)
+            gh = int(rm["goals_home"] or 0)
+            ga = int(rm["goals_away"] or 0)
+            d = rm["date"].strftime('%Y-%m-%d') if rm.get("date") else "-"
+            lines.append(f"{d} {rm['home_name']} {gh}-{ga} {rm['away_name']}（{rm['league_name']}）")
+        return f"近{len(rows)}次交锋(由近及远):\n" + "\n".join(lines)
+    except Exception as e:
+        logger.debug(f"本地聚合交锋记录失败 home={home_id} away={away_id}: {e}")
+        return "无交锋记录"
 
 
-def _bayes_evidence(db, fixture: dict, lineups_text: str,
-                    intel_status: str = "UNAVAILABLE") -> tuple[list[dict], list[dict], list[str]]:
-    """Create a source ledger and only mechanically-supported Bayesian updates.
+def _detective_evidence(db, fixture: dict, lineups_text: str,
+                        intel_status: str = "UNAVAILABLE") -> tuple[list[dict], list[str], str]:
+    """侦探模式的数据账本：只收集可审计来源与风险提示，不做概率证据更新。
 
-    The ledger is saved even for unavailable fields.  This is important: an
-    absent Field Tilt/PPDA feed is a known uncertainty, not permission for the
-    LLM to invent a tactical conclusion.
-
-    ``CANDIDATE`` 只保留「本场尚未真正取到该场次数据」的来源。已确认取到的来源
-    在构造后按实际结果回写成 AVAILABLE / UNAVAILABLE，避免账本恒为 CANDIDATE 而
-    沦为纯意图清单。
-
-    注意 ``official_lineups`` 刻意保持 CANDIDATE：fixtures/lineups 当前返回的并
-    非本场数据，不能算作已核验来源。
+    概率结论由 LLM 的十一维软打分给出（「模型先验」维是唯一数值锚点），后端
+    不再用 log-odds 更新概率。账本与风险仅用于审计与 deep_report 参考。
     """
     now = datetime.now().isoformat()
-    # official_fixture 已移除：本场比赛信息实际来自本地 fixtures 表，与
-    # source-local-fixtures 是同一个数据源，保留一条只会让账本重复计数。
-    # fbref / understat 已移除：两者登记的分别是「队名搜索页」与「联赛整赛季页」，
-    # 无法解析到单场 fixture，属永远无法核验的来源，留作 CANDIDATE 等于名不副实，
-    # 故整条删除。它们的战术数据角色由 flashscore(每场 stats 页回填) 接管。
     candidates = [
         ("official_lineups", f"API-Football fixtures/lineups?fixture={fixture['id']}"),
         ("flashscore", "fixture_statistics:passes_final_third ← Flashscore .../summary/stats/overall/"),
@@ -1159,82 +1170,36 @@ def _bayes_evidence(db, fixture: dict, lineups_text: str,
     ledger.append({"id": "source-local-fixtures", "kind": "local_verified_history",
                    "query_or_url": "fixtures/fixture_statistics", "fetched_at": now,
                    "status": "AVAILABLE", "tier": 1})
-
-    # 回写真实取数结果。club_news 由 Firecrawl 情报抓取落地，其实际检索词与该条
-    # 示意 URL 不同，但来源归属一致。official_injuries 已移除：本地无 injuries
-    # 数据、fixtures/players 也已停止同步，该来源永远无法解析。
     resolved = {"club_news": intel_status}
     for entry in ledger:
         if entry["kind"] in resolved:
             entry["status"] = resolved[entry["kind"]]
 
-    updates: list[dict] = []
     risks: list[str] = []
-    # Rest is completely reproducible from locally stored, completed matches.
+    # 赛程密度：作为十一维之一的数据点注入 prompt，不再移动概率
+    rest_parts = []
     for side, team_id in (("home", fixture["home_id"]), ("away", fixture["away_id"])):
         row = db.execute(text("""
             SELECT date FROM fixtures WHERE (home_id=:team OR away_id=:team)
               AND date < :kickoff AND status_short IN ('FT','AET','PEN')
             ORDER BY date DESC LIMIT 1
         """), {"team": team_id, "kickoff": fixture["date"]}).fetchone()
+        label = "主队" if side == "home" else "客队"
         if not row or not row[0] or not fixture.get("date"):
-            updates.append({"type": "schedule_density", "side": side, "status": "UNAVAILABLE",
-                            "reason": "缺少上一场已完赛时间", "source_ids": ["source-local-fixtures"]})
+            rest_parts.append(f"{label}距上场：UNAVAILABLE")
             continue
         rest_days = max(0.0, (fixture["date"] - row[0]).total_seconds() / 86400)
-        status = "AVAILABLE"
-        delta = -0.035 if rest_days < 3 else (-0.015 if rest_days < 4 else 0.0)
-        updates.append({"type": "schedule_density", "side": side, "status": status,
-                        "delta": delta, "cap": 0.035, "rest_days": round(rest_days, 2),
-                        "reason": "短休赛程" if delta else "休息时间正常",
-                        "source_ids": ["source-local-fixtures"]})
-        if delta:
-            risks.append(f"{('主队' if side == 'home' else '客队')}短休，体能不确定性上升")
+        rest_parts.append(f"{label}距上场 {rest_days:.1f} 天")
+        if rest_days < 3:
+            risks.append(f"{label}短休（{rest_days:.1f} 天），体能不确定性上升")
+    schedule_text = "；".join(rest_parts)
 
-    # Confirmation changes confidence, but it is not assumed to be a positive
-    # or negative team-strength shock without player-role evidence.
     confirmed = "确认首发:" in (lineups_text or "")
-    updates.append({"type": "lineup_confirmation", "status": "AVAILABLE" if confirmed else "UNAVAILABLE",
-                    "side": "draw", "delta": 0.0, "cap": 0.0,
-                    "reason": "已取得确认首发" if confirmed else "未取得确认首发，不能假设最强阵容",
-                    "source_ids": ["source-1"]})
     if not confirmed:
         risks.append("首发未确认；核心轴线伤停和轮换影响只能降级处理")
 
-    # 无效控球(possession trap): 控球占比 − Field Tilt(进攻三区传球占比) = 效力差。
-    # 效力差显著为正 = 球权集中在中后场 = 无效控球。
-    # Field Tilt 来自 Flashscore 的 passes_final_third, 控球率来自 API-Football 的
-    # Ball Possession。窗口内样本不齐一律 UNAVAILABLE, 不用射门/角球做代理近似。
-    for side, team_id in (("home", fixture["home_id"]), ("away", fixture["away_id"])):
-        ft = _recent_field_tilt_gap(db, team_id, fixture.get("date"))
-        if ft["status"] != "AVAILABLE":
-            updates.append({"type": "possession_trap", "status": "UNAVAILABLE", "side": side,
-                            "reason": f"{ft['reason']}；因此不以单独控球率推断无效控球",
-                            "source_ids": ["source-2", "source-local-fixtures"]})
-            continue
-        gap = ft["gap"]
-        trapped = gap >= FIELD_TILT_GAP_TRIGGER
-        updates.append({
-            "type": "possession_trap", "status": "AVAILABLE", "side": side,
-            "delta": -FIELD_TILT_CAP if trapped else 0.0,
-            "cap": FIELD_TILT_CAP, "gap": gap, "samples": ft["samples"],
-            "reason": (f"控球占比高于三区传球占比 {gap:.1%}，控球多为无效控球"
-                       if trapped else
-                       f"控球占比与三区传球占比差 {gap:.1%}，未触发无效控球"),
-            "source_ids": ["source-2", "source-local-fixtures"],
-        })
-        if trapped:
-            risks.append(
-                f"{'主队' if side == 'home' else '客队'}控球偏向中后场，"
-                f"控球优势未转化为进攻三区压力")
-    updates.append({
-        "type": "style_matchup", "status": "UNAVAILABLE", "side": None,
-        "reason": ("无经核验的身高/回追/出球弱点对位数据：球员属性仅有 players 表历史快照，"
-                   "无法构建本场对位指标；原先引用的 fbref/understat 搜索/联赛页不能按场解析，"
-                   "已从来源账本中删除"),
-        "source_ids": [],
-    })
-    return ledger, updates, risks
+    return ledger, risks, schedule_text
+
 
 
 def _competition_context(fixture: dict) -> str:
@@ -1274,7 +1239,7 @@ def _build_llm_prompt(fixture: dict, xgb_result: dict, odds_text: str,
                       home_standings: str, away_standings: str,
                       lineups_text: str, weather_text: str = "",
                       intelligence_markdown: str = "",
-                      bayes_context: dict | None = None,
+                      detective_context: dict | None = None,
                       home_xg_text: str = "", away_xg_text: str = "",
                       calibration_hint: str = "",
                       market_over25_prob: float | None = None,
@@ -1283,12 +1248,18 @@ def _build_llm_prompt(fixture: dict, xgb_result: dict, odds_text: str,
     top3_str = '  '.join(f"{t['score']}({t['prob']:.0%})" for t in pw['top3'])
 
     competition_context = _competition_context(fixture)
-    bayes_context = bayes_context or {}
-    evidence_text = json.dumps(bayes_context.get("evidence", []), ensure_ascii=False)
+    detective_context = detective_context or {}
+    evidence_text = json.dumps(detective_context.get("evidence", []), ensure_ascii=False)
 
-    # XGBoost 先验（未经贝叶斯修正）：与 P0/P1 区分。
-    # 注意 pw(=xgb_result) 的胜平负已被 P1 覆盖，不能当作先验。
-    xgb_prior = bayes_context.get("xgb_prior") or {}
+    # 十一维之「模型先验」：宿主用 blend_prior(Elo + XGBoost) 混合的唯一数值锚点。
+    model_prior = detective_context.get("model_prior") or {}
+    if all(v is not None for v in (model_prior.get('home'), model_prior.get('draw'), model_prior.get('away'))):
+        model_prior_text = f"主{model_prior['home']:.0%} 平{model_prior['draw']:.0%} 客{model_prior['away']:.0%}"
+    else:
+        model_prior_text = "暂无"
+
+    # XGBoost 原始先验（未经 Elo 混合），仅供校准参考。
+    xgb_prior = detective_context.get("xgb_prior") or {}
     model_probs = {'主胜': xgb_prior.get('home'), '平局': xgb_prior.get('draw'), '客胜': xgb_prior.get('away')}
     if all(v is not None for v in model_probs.values()):
         xgb_win_text = f"主{model_probs['主胜']:.0%} 平{model_probs['平局']:.0%} 客{model_probs['客胜']:.0%}"
@@ -1301,7 +1272,7 @@ def _build_llm_prompt(fixture: dict, xgb_result: dict, odds_text: str,
 
     # Elo 段落预先拼好（f-string 里不嵌多行三元）：team_elos 缺队时显式写明暂无，
     # 避免模型在拿不到的项上自行臆造实力差。
-    elo_meta = bayes_context.get("elo") or {}
+    elo_meta = detective_context.get("elo") or {}
     if elo_meta.get("status") == "AVAILABLE" and elo_meta.get("home_elo") is not None \
             and elo_meta.get("away_elo") is not None:
         elo_gap = float(elo_meta["home_elo"]) - float(elo_meta["away_elo"])
@@ -1332,6 +1303,9 @@ def _build_llm_prompt(fixture: dict, xgb_result: dict, odds_text: str,
         else "暂无（blend_total 用 50% 兜底）"
     )
 
+    h2h_text = detective_context.get("h2h") or "无交锋记录"
+    schedule_text = detective_context.get("schedule") or "UNAVAILABLE"
+
     # 分析方法与最终输出由 codex 技能接管：技能负责推演过程，但最终回复只交付 JSON。
     skill_name = (settings.codex_skill_name or "").strip()
 
@@ -1352,35 +1326,40 @@ def _build_llm_prompt(fixture: dict, xgb_result: dict, odds_text: str,
     *【{fixture['home_name']} 数据】
     积分榜: {home_standings}
     近10场战绩: {home_stats}
-    近5场战术xG: {home_xg_text}
+    近5场战术画像: {home_xg_text}
 
     *【{fixture['away_name']} 数据】
     积分榜: {away_standings}
     近10场战绩: {away_stats}
-    近5场战术xG: {away_xg_text}
+    近5场战术画像: {away_xg_text}
+
+    *【交锋脉络】结构化 H2H（十一维之一，仅作背景，多年未交手的陈旧交锋降权）
+    {h2h_text}
 
     *【赔率数据】
     {odds_section}
     市场去水大球概率(P>2.5，供 blend_total 的 p_market_over25): {market_over25_text}
 
-    *【贝叶斯结果】P0/P1 为宿主已计算的输入，不得伪造或杜撰盘口；你的 win/win_pct 是独立判断，可与 P1 不同但需说明依据
-    P0: {json.dumps(bayes_context.get('p0', {}), ensure_ascii=False)}
-    P1: {json.dumps(bayes_context.get('p1', {}), ensure_ascii=False)}
-    风险: {json.dumps(bayes_context.get('risks', []), ensure_ascii=False)}
+    *【赛程密度】十一维之一，数据点，不做概率修正
+    {schedule_text}
+
+    *【十一维画像数据】「模型先验」是唯一数值锚点（Elo+XGBoost 混合），其余十维由你按注入数据软打分，不要臆造；你的 win/win_pct 是独立判断，可与模型先验不同但需说明依据
+    模型先验(主/平/客): {model_prior_text}
+    风险提示: {json.dumps(detective_context.get('risks', []), ensure_ascii=False)}
     证据账本: {evidence_text}
 
     *【Elo 评分】球队长期实力的客观标尺，用于检验市场定价与模型结论是否偏离基本面
     {elo_section}
 
-    *【机器模型数据】XGBoost 原始输出（先验与参数，未经贝叶斯修正），仅供校准参考
+    *【机器模型数据】XGBoost 原始输出（先验与参数，未经 Elo 混合），仅供校准参考
     胜平负先验: {xgb_win_text}
     参考 λ（回归器原始输出，仅参考）: {lambda_text}（让球/大小球以【参考派生值】为派生基准，不要直接用该 λ）
     大小球参考(模型P>2.5，供 blend_total 的 p_model_over25):{pw['over25_prob']:.0%}大球
     Top3比分参考: {top3_str}
     模型最高项:{model_top_text}
 
-    *【参考派生值】宿主已按 blend_total（市场65%/模型35%）+ solve_lambda 以 P1 两路份额预计算，是让球/大小球的默认派生基准，不必自己跑 core.py；有独立判断时按偏离规则（与自洽分布偏差 ≥10pp 且写明量化依据）调整
-    {derived_text or '暂无（P1 或赔率不足，按 skill 默认规则自行派生）'}
+    *【参考派生值】宿主已按 blend_total（市场65%/模型35%）+ solve_lambda 以模型先验两路份额预计算，是让球/大小球的默认派生基准，不必自己跑脚本；有独立判断时按偏离规则（与自洽分布偏差 ≥10pp 且写明量化依据）调整
+    {derived_text or '暂无（模型先验或赔率不足，按 skill 默认规则自行派生）'}
 
     *【校准方向参考】（历史统计，仅供对称校验，不强制服从）
     {calibration_hint}
@@ -1392,6 +1371,9 @@ def _build_llm_prompt(fixture: dict, xgb_result: dict, odds_text: str,
     输出约束,请严格输出JSON格式:
     {{"win":"主胜|平局|客胜",
     "win_pct":"win 所选项的概率（win=主胜则主胜概率），如85%",
+    "home_pct":"主胜概率，与draw_pct/away_pct合成最终1X2分布（和=100%），如45%",
+    "draw_pct":"平局概率，如25%",
+    "away_pct":"客胜概率，如30%",
     "score":"三个最可能比分用逗号分隔如2-1,1-1,3-0",
     "handicap_num":"让球盘口线，负数=主队让，正数=客队让，如-1=主让1球（必须取已提供赔率中的盘口）",
     "handicap_team":"建议下注的一方：主队或客队",
@@ -1499,38 +1481,34 @@ def predict_fixture(fixture_id: int, db=None) -> dict:
         weather_text = _fetch_weather_text(fixture.get('weather_city'), fixture.get('timestamp'))
         intelligence_markdown, intel_status = _fetch_intelligence_markdown(fixture)
 
-        # 4.5 Auditable Bayesian layer.  XGBoost is retained as an informed
-        # prior, while only bounded, recorded evidence is allowed to alter it.
+        # 4.5 侦探模式：模型先验 = blend_prior(Elo + XGBoost)，是十一维里唯一
+        # 数值锚点。不再做 log-odds 证据更新，概率结论由 LLM 的十一维软打分给出。
         xgb_prior = {
             "home": xgb_result["win_home"], "draw": xgb_result["win_draw"],
             "away": xgb_result["win_away"],
         }
         elo_prior, elo_meta = team_elo_prior(db, fixture)
-        p0 = blend_prior(elo_prior, xgb_prior) if elo_prior else xgb_prior
-        evidence, updates, risks = _bayes_evidence(db, fixture, lineups_text, intel_status)
+        model_prior = blend_prior(elo_prior, xgb_prior) if elo_prior else dict(xgb_prior)
+        h2h_text = _fetch_h2h_via_db(db, fixture['home_id'], fixture['away_id'], fixture.get('date'))
+        evidence, risks, schedule_text = _detective_evidence(db, fixture, lineups_text, intel_status)
         if elo_prior is None:
-            risks.append("team_elos 缺少球队 Elo；P0 已降级为 XGBoost 先验")
-        p1, applied_updates = apply_updates(p0, updates)
-        market_check = market_divergence(odds.get("odds_data", []) if odds else [], p1)
+            risks.append("team_elos 缺少球队 Elo；模型先验已降级为 XGBoost 先验")
+        market_check = market_divergence(odds.get("odds_data", []) if odds else [], model_prior)
         if market_check.get("risk"):
             risks.append(market_check["risk"])
         if market_check.get("status") != "AVAILABLE":
             risks.append("缺少完整市场赔率；盘口相关结论已降级")
-        bayes_context = {
-            "version": BAYES_VERSION,
-            "p0": p0,
-            "p1": p1,
-            "evidence": evidence,
-            "updates": applied_updates,
-            "risks": risks,
+        detective_context = {
+            "model_prior": model_prior,
             "elo": elo_meta,
             "xgb_prior": xgb_prior,
+            "evidence": evidence,
+            "risks": risks,
             "market_check": market_check,
+            "h2h": h2h_text,
+            "schedule": schedule_text,
         }
-        # Existing public fields remain compatible but now expose final P1.
-        xgb_result["win_home"] = p1["home"]
-        xgb_result["win_draw"] = p1["draw"]
-        xgb_result["win_away"] = p1["away"]
+        # win_home/win_draw/win_away 改在拿到 LLM 最终 1X2 后写入（见第 6 步）。
 
         # 5. LLM
         llm_result = None
@@ -1542,9 +1520,9 @@ def predict_fixture(fixture_id: int, db=None) -> dict:
             # 避免 LLM 自己去解析多庄家赔率文本。
             market_over25_prob = None
             cons = None
-            # P1 两路份额：无 2.5 线时 _market_over25_prob 需要它做 λ 拆分换算。
-            _p1 = bayes_context.get("p1") or {}
-            _wh, _wa = float(_p1.get("home", 0) or 0), float(_p1.get("away", 0) or 0)
+            # 模型先验两路份额：无 2.5 线时 _market_over25_prob 需要它做 λ 拆分换算。
+            _wh = float(model_prior.get("home", 0) or 0)
+            _wa = float(model_prior.get("away", 0) or 0)
             share = _wh / (_wh + _wa) if _wh + _wa > 0 else 0.55
             try:
                 cons = consensus([odds["odds_data"]])
@@ -1554,16 +1532,16 @@ def predict_fixture(fixture_id: int, db=None) -> dict:
                 logger.warning("校准方向参考生成失败 fixture={}: {}", fixture_id, e)
                 calibration_hint = ""
             # 宿主预计算让球/大小球派生基准（blend_total → solve_lambda），
-            # 替代 skill 让 LLM 自行 exec core.py 的不可控路径。
+            # 以模型先验为派生基准注入 prompt，替代 skill 让 LLM 自行跑脚本的不可控路径。
             derived_text = build_derived_context(
-                bayes_context.get("p1") or {}, market_over25_prob,
+                model_prior, market_over25_prob,
                 xgb_result.get("over25_prob"), cons,
             )
             prompt = _build_llm_prompt(fixture, xgb_result, odds_text,
                                        home_stats, away_stats,
                                        home_standings, away_standings,
                                        lineups_text, weather_text,
-                                       intelligence_markdown, bayes_context,
+                                       intelligence_markdown, detective_context,
                                        home_xg_text, away_xg_text,
                                        calibration_hint=calibration_hint,
                                        market_over25_prob=market_over25_prob,
@@ -1579,14 +1557,28 @@ def predict_fixture(fixture_id: int, db=None) -> dict:
             logger.warning(f"预测失败 fixture={fixture_id}: LLM 未返回完整盘口预测，跳过入库")
             raise PredictionLLMError("LLM 未返回完整/合规的让球或大小球预测结果（可重试）")
 
-        # 贝叶斯到此为止：它只负责修正 XGBoost（已写回 xgb_result），不再反向
-        # 覆盖 LLM 的推导。win_* 落的是贝叶斯修正后的模型概率，llm_win/llm_score/
-        # llm_win_pct 落的是 LLM 自己的判断，两者并排可直接对照差异。
-        logger.info("贝叶斯修正胜平负: P0(elo+xgb)=%s -> P1(证据后验)=%s", p0, p1)
+        # win_* 落 LLM 最终 1X2 分布（home_pct/draw_pct/away_pct），与 llm_win 同源；
+        # 解析失败则回退模型先验，避免三列落空。
+        llm_home = _pct_to_float(llm_result.get('home_pct'))
+        llm_draw = _pct_to_float(llm_result.get('draw_pct'))
+        llm_away = _pct_to_float(llm_result.get('away_pct'))
+        if llm_home is not None and llm_draw is not None and llm_away is not None:
+            xgb_result["win_home"] = llm_home
+            xgb_result["win_draw"] = llm_draw
+            xgb_result["win_away"] = llm_away
+        else:
+            logger.warning("fixture={} 三路概率解析失败，win_* 回退模型先验", fixture_id)
+            xgb_result["win_home"] = model_prior["home"]
+            xgb_result["win_draw"] = model_prior["draw"]
+            xgb_result["win_away"] = model_prior["away"]
+
+        logger.info("模型先验(elo+xgb)={}；LLM 最终 1X2={}/{}/{}",
+                    model_prior, llm_result.get('home_pct'),
+                    llm_result.get('draw_pct'), llm_result.get('away_pct'))
 
         # 6. 写库（外部情报只注入 prompt 与本次返回，不再落库）
         _save_prediction(db, fixture, xgb_result, llm_result, odds, model_group,
-                         bayes_context,
+                         detective_context,
                          llm_model=llm_model)
 
         # 近10场原始战绩仅本次返回给前端核对，不落库
@@ -1595,7 +1587,7 @@ def predict_fixture(fixture_id: int, db=None) -> dict:
             'llm': {**llm_result, 'home_stats': home_stats, 'away_stats': away_stats},
             'weather': weather_text,
             'intelligence_markdown': intelligence_markdown,
-            'bayes': bayes_context,
+            'bayes': detective_context,
             'model_group': model_group,
         }
         logger.info(
@@ -1614,9 +1606,9 @@ def _save_prediction(db, fixture, xgb, llm, odds, model_group, bayes=None,
                      llm_model: str | None = None):
     """写入预测结果。
 
-    贝叶斯概率（P0/P1/version）不落库：实测 P1 恒等于 P0，而 win_home/win_draw/
-    win_away 存的本就是 P1，再存一份只是重复副本。但来源账本、证据更新、风险提示
-    属于可审计信息，予以保留，便于事后复盘某次预测当时究竟依据了什么。
+    win_home/win_draw/win_away 落的是 LLM 最终 1X2 分布（home_pct/draw_pct/away_pct），
+    与 llm_win 同源。贝叶斯证据更新（P0/P1/updates）已废弃，不再落库；来源账本、
+    风险提示与市场校验属于可审计信息，予以保留，便于事后复盘某次预测当时依据了什么。
 
     llm_model 落的是实际出结论的那个预测模型的名字（codex:<模型名>）：
     主模型可用时是 prediction_llm_model，主模型失败改由备用模型出结果时是
@@ -1679,7 +1671,7 @@ def _save_prediction(db, fixture, xgb, llm, odds, model_group, bayes=None,
         'ldr': llm.get('deep_report'),
         'hcn': llm.get('handicap_num'), 'hct': llm.get('handicap_team'), 'hcp': llm.get('handicap_pct'),
         'oun': llm.get('ou_line'), 'out': llm.get('ou_type'), 'oup': llm.get('ou_pct'),
-        'bupdates': _j((bayes or {}).get('updates')),
+        'bupdates': None,
         'bevidence': _j((bayes or {}).get('evidence')),
         'brisk': _j({"risks": (bayes or {}).get('risks', []),
                      "market": (bayes or {}).get('market_check')}) if bayes else None,

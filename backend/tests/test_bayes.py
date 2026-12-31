@@ -1,7 +1,9 @@
+import json
 import math
+import os
 
 from prediction.bayes import (
-    apply_updates, blend_prior, calculate_elo_change, elo_probabilities,
+    blend_prior, calculate_elo_change, elo_probabilities,
     market_divergence, normalize_3way, poisson_markets,
 )
 
@@ -27,21 +29,6 @@ def test_finished_fixture_elo_change_is_zero_sum_and_rewards_home_win():
     assert math.isclose(home_delta + away_delta, 0.0)
 
 
-def test_unavailable_evidence_never_changes_prior():
-    prior = {"home": 0.45, "draw": 0.28, "away": 0.27}
-    result, audit = apply_updates(prior, [{"type": "possession_trap", "status": "UNAVAILABLE", "side": "home", "delta": .5}])
-    assert result == prior
-    assert audit[0]["applied_delta"] == 0.0
-
-
-def test_available_update_is_bounded_and_directional():
-    prior = {"home": 0.4, "draw": 0.3, "away": 0.3}
-    result, audit = apply_updates(prior, [{"status": "AVAILABLE", "side": "away", "delta": .9, "cap": .03}])
-    assert audit[0]["applied_delta"] == .03
-    assert result["away"] > prior["away"]
-    assert math.isclose(sum(result.values()), 1.0)
-
-
 def test_poisson_market_and_devig_market_check():
     markets = poisson_markets(1.4, 0.9)
     assert math.isclose(sum(markets["1x2"].values()), 1.0, abs_tol=1e-3)
@@ -49,3 +36,17 @@ def test_poisson_market_and_devig_market_check():
     check = market_divergence(odds, markets["1x2"])
     assert check["status"] == "AVAILABLE"
     assert math.isclose(sum(check["market"].values()), 1.0)
+
+
+def test_prediction_schema_requires_final_1x2_fields():
+    """预测输出契约必须包含 LLM 最终 1X2 三路概率，供 win_* 落库。"""
+    schema_path = os.path.join(
+        os.path.dirname(__file__), "..", "llm", "schemas", "prediction_output.schema.json",
+    )
+    with open(schema_path, encoding="utf-8") as fh:
+        schema = json.load(fh)
+    required = set(schema["required"])
+    for field in ("home_pct", "draw_pct", "away_pct"):
+        assert field in schema["properties"]
+        assert field in required
+    assert schema["additionalProperties"] is False

@@ -14,7 +14,6 @@ import numpy as np
 from scipy.stats import poisson
 from sqlalchemy import text
 
-BAYES_VERSION = "bayes-v2"
 ELO_BASE = 1500.0
 ELO_K = 20.0
 HOME_ELO_ADVANTAGE = 55.0
@@ -168,38 +167,6 @@ def blend_prior(elo: dict[str, float], xgb: dict[str, float], xgb_weight: float 
     raw = {k: _clip(elo[k]) ** (1 - xgb_weight) * _clip(xgb[k]) ** xgb_weight
            for k in ("home", "draw", "away")}
     return normalize_3way(raw)
-
-
-def apply_updates(prior: dict[str, float], updates: list[dict[str, Any]]) -> tuple[dict[str, float], list[dict[str, Any]]]:
-    """Apply bounded log-odds evidence updates and return the applied audit rows.
-
-    An update has ``side`` (home/away/draw), a signed ``delta`` in probability
-    points and an optional absolute ``cap``.  Unsupported/unavailable rows are
-    saved but cannot move probabilities.
-    """
-    logits = {k: math.log(_clip(prior[k])) for k in prior}
-    applied = []
-    changed = False
-    for item in updates:
-        record = dict(item)
-        if record.get("status") != "AVAILABLE" or record.get("side") not in logits:
-            record["applied_delta"] = 0.0
-            applied.append(record)
-            continue
-        cap = abs(float(record.get("cap", 0.05)))
-        delta = max(-cap, min(cap, float(record.get("delta", 0.0))))
-        # A probability-point shift is represented as a small log-weight;
-        # normalisation below distributes the counter-move to other outcomes.
-        logits[record["side"]] += delta
-        changed = changed or bool(delta)
-        record["applied_delta"] = delta
-        applied.append(record)
-    if not changed:
-        # Preserve the caller's already-normalised prior byte-for-byte when
-        # evidence was unavailable or informational only.
-        return dict(prior), applied
-    max_logit = max(logits.values())
-    return normalize_3way({k: math.exp(v - max_logit) for k, v in logits.items()}), applied
 
 
 def poisson_markets(lambda_home: float, lambda_away: float, max_goals: int = 10) -> dict[str, Any]:
